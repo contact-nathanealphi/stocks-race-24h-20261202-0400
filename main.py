@@ -9,7 +9,9 @@ it only re-enters above the peak of the ride it just left, and only after a
 20-bar cool-off since that exit, which keeps it out of post-peak chop. Entries need a minimum trend efficiency (net 60-bar move
 over the 60-bar path length) so sideways noise rarely starts a ride. A small
 trade-count filler near the end of the window guarantees the race's 20-trade
-bar even on a quiet day, trading only its own flagged position.
+bar even on a quiet day, trading only its own flagged position; from bar 900
+the core buys reserve the filler's stake in cash while the trade count is
+still short of its target, so a fully invested core can never starve it.
 
 Everything is causal and deterministic: indicators read closes up to the
 current bar, fills are decided for the next open, no clock, no network, no
@@ -26,7 +28,7 @@ import makefun_bars
 FAST = 16
 SLOW = 48
 SLOPE_BARS = 30
-RET_BARS = 30
+RET_BARS = 25
 ER_BARS = 60
 ER_MIN = 0.25
 BOOST_RET = 0.0025
@@ -38,7 +40,7 @@ ADD_WAIT = 15               # ...or after 15 bars while still trending up
 BOOST_WAIT = 5
 RUNGS = (1015, 1030)        # sell a third at +1.5%, another third at +3.0% over cost (per mille)
 TRAIL_BPS = 110             # 1.10% trailing stop from the ride's peak close
-TRAIL_AH_BPS = 60           # 0.60% after 21:00 UTC
+TRAIL_AH_BPS = 46           # 0.46% after 21:00 UTC
 EXIT_BAND = 0.998           # exit when EMA16 < EMA48 * 0.998
 EXIT_COOLDOWN = 20          # bars a symbol must cool off after an exit before re-entry
 BUY_SLIP_BPS = 1000
@@ -234,7 +236,14 @@ class Bot:
                     if add and (trend_ok or boost):
                         cands.append((-slope, sym, BOOST_BPS if boost else TRANCHE_BPS))
             cands.sort()
-            cash_left = state.cash
+            # From bar 900, while the trade count is short of the filler
+            # target, core buys may not spend the filler's stake: a fully
+            # pyramided core must never leave the filler without cash.
+            reserve = (FILLER_NOTIONAL + 5_000_000) if (self.fills < FILLER_TARGET and seq >= 900) else 0
+            cash_left = state.cash - reserve
+            if cash_left < 0:
+                cash_left = 0
+            core_spent = 0
             for _neg_slope, sym, bps in cands:
                 st = self.syms[sym]
                 amt = state.equity * bps // 10000
@@ -249,6 +258,7 @@ class Bot:
                                "notional_quote_units": amt,
                                "max_slippage_bps": BUY_SLIP_BPS})
                 cash_left -= amt
+                core_spent += amt
                 st.last_buy_seq = seq
                 st.lvl += 1
                 if sym not in state.positions:
@@ -256,8 +266,12 @@ class Bot:
                     st.rung = 0
 
             # Trade-count filler: only its own position, only late and short.
+            # It buys only with cash truly left after this reply's core buys;
+            # if the core already spent the cash in earlier bars, it first
+            # trims the largest core position by the shortfall (the trim
+            # fills at the next open and funds the filler buy a bar later).
             if (self.filler_sym is None and FILLER_START <= seq < FILLER_END
-                    and self.fills < FILLER_TARGET and cash_left >= FILLER_NOTIONAL):
+                    and self.fills < FILLER_TARGET):
                 best = None
                 best_ret = None
                 for sym in present:
@@ -267,13 +281,36 @@ class Bot:
                     if r is not None and (best_ret is None or r > best_ret):
                         best_ret = r
                         best = sym
+                avail = state.cash - core_spent
                 if best is not None and state.weight_room(best) >= FILLER_NOTIONAL:
-                    orders.append({"side": "buy", "symbol": best,
-                                   "notional_quote_units": FILLER_NOTIONAL,
-                                   "max_slippage_bps": BUY_SLIP_BPS})
-                    self.filler_sym = best
-                    self.filler_seq = seq
-                    self.filler_peak = self.syms[best].closes[-1]
+                    if avail >= FILLER_NOTIONAL:
+                        orders.append({"side": "buy", "symbol": best,
+                                       "notional_quote_units": FILLER_NOTIONAL,
+                                       "max_slippage_bps": BUY_SLIP_BPS})
+                        self.filler_sym = best
+                        self.filler_seq = seq
+                        self.filler_peak = self.syms[best].closes[-1]
+                    else:
+                        need = FILLER_NOTIONAL - avail + 2_000_000
+                        big = None
+                        big_val = 0
+                        for sym in present:
+                            if sym == self.filler_sym or sym in sold:
+                                continue
+                            h = state.positions.get(sym)
+                            if h is None:
+                                continue
+                            v = state.value(sym, h.qty)
+                            if v > big_val:
+                                big_val = v
+                                big = sym
+                        if big is not None and big_val > 0:
+                            h = state.positions[big]
+                            q = h.qty if big_val <= need else h.qty * need // big_val
+                            if q > 0:
+                                orders.append({"side": "sell", "symbol": big, "qty": q,
+                                               "max_slippage_bps": SELL_SLIP_BPS})
+                                sold.add(big)
         return orders
 
 
