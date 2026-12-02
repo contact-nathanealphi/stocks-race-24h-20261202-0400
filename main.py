@@ -5,8 +5,8 @@ TSLAX). It accumulates into sustained up-trends in tranches, adds faster when a
 ride accelerates, takes partial profits on two rungs, and exits on a trailing
 stop (tighter after 21:00 UTC, when the US regular session is over and the
 pools thin out) or when the fast EMA falls under the slow one. After an exit
-it only re-enters above the peak of the ride it just left, which keeps it out
-of post-peak chop. Entries need a minimum trend efficiency (net 60-bar move
+it only re-enters above the peak of the ride it just left, and only after a
+20-bar cool-off since that exit, which keeps it out of post-peak chop. Entries need a minimum trend efficiency (net 60-bar move
 over the 60-bar path length) so sideways noise rarely starts a ride. A small
 trade-count filler near the end of the window guarantees the race's 20-trade
 bar even on a quiet day, trading only its own flagged position.
@@ -30,7 +30,7 @@ RET_BARS = 30
 ER_BARS = 60
 ER_MIN = 0.25
 BOOST_RET = 0.0025
-TRANCHE_BPS = 1000          # 10% of equity per tranche
+TRANCHE_BPS = 950          # 9.5% of equity per tranche
 BOOST_BPS = 1500            # 15% of equity per boost tranche
 MIN_BUY = 25_000_000        # $25 in quote units
 ADD_STEP = 0.003            # add a tranche per +0.3% above average cost
@@ -40,6 +40,7 @@ RUNGS = (1015, 1030)        # sell a third at +1.5%, another third at +3.0% over
 TRAIL_BPS = 110             # 1.10% trailing stop from the ride's peak close
 TRAIL_AH_BPS = 60           # 0.60% after 21:00 UTC
 EXIT_BAND = 0.998           # exit when EMA16 < EMA48 * 0.998
+EXIT_COOLDOWN = 20          # bars a symbol must cool off after an exit before re-entry
 BUY_SLIP_BPS = 1000
 SELL_SLIP_BPS = 10000
 NO_BUY_SEQ = 1400           # stop opening risk in the last 40 bars
@@ -52,7 +53,7 @@ FILLER_HOLD = 35
 
 class Sym:
     __slots__ = ("closes", "ef", "es", "es_hist", "peak", "exit_peak", "lvl",
-                 "last_buy_seq", "rung")
+                 "last_buy_seq", "rung", "last_exit_seq")
 
     def __init__(self):
         self.closes = []
@@ -64,6 +65,7 @@ class Sym:
         self.lvl = 0
         self.last_buy_seq = -10 ** 9
         self.rung = 0
+        self.last_exit_seq = -10 ** 9
 
     def add_bar(self, close):
         self.closes.append(close)
@@ -188,6 +190,7 @@ class Bot:
                                "max_slippage_bps": SELL_SLIP_BPS})
                 sold.add(sym)
                 st.exit_peak = st.peak
+                st.last_exit_seq = seq
                 st.peak = 0
                 st.lvl = 0
                 st.rung = 0
@@ -213,6 +216,8 @@ class Bot:
                 boost = ret30 > BOOST_RET and st.ef > st.es
                 held = sym in state.positions
                 if not held:
+                    if seq - st.last_exit_seq < EXIT_COOLDOWN:
+                        continue
                     if st.exit_peak > 0 and c <= st.exit_peak:
                         continue
                     if trend_ok or boost:
